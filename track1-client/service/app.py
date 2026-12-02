@@ -8,10 +8,11 @@ from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from service.settings import ServiceSettings, validate_settings_or_raise
+from service.streaming import StreamingBackend
 
 logger = logging.getLogger("inference.service")
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -33,7 +34,6 @@ class FakeInferenceBackend:
         self.loaded = False
 
     async def generate(self, prompt: str, max_new_tokens: int) -> tuple[str, int]:
-        # Simulate lightweight non-blocking token generation
         await asyncio.sleep(0.005)
         generated_tokens = min(max_new_tokens, max(1, len(prompt.split()) + 3))
         text = f"[{self.model_id}] Echo({generated_tokens} tok): {prompt[:64]}"
@@ -44,6 +44,10 @@ class GenerateRequest(BaseModel):
     prompt: str = Field(..., min_length=1, description="Non-empty input prompt")
     max_new_tokens: int = Field(default=32, ge=1, le=2048)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    stream: bool = Field(default=False)
+    num_chunks: int = Field(default=5, ge=1, le=100)
+    chunk_delay_sec: float = Field(default=0.02, ge=0.0, le=5.0)
+    fail_on_chunk: Optional[int] = Field(default=None, ge=1)
 
 
 class GenerateResponse(BaseModel):
@@ -69,7 +73,9 @@ def create_app(settings: Optional[ServiceSettings] = None) -> FastAPI:
         app.state.is_ready = False
         app.state.in_flight = 0
         backend = FakeInferenceBackend(model_id=cfg.model_id)
+        streaming_backend = StreamingBackend(model_id=cfg.model_id)
         app.state.backend = backend
+        app.state.streaming_backend = streaming_backend
 
         await backend.load(delay_sec=cfg.startup_delay_sec)
         if not cfg.force_unready:
@@ -79,31 +85,21 @@ def create_app(settings: Optional[ServiceSettings] = None) -> FastAPI:
             yield
         finally:
             app.state.is_ready = False
+            for task in list(streaming_backend.active_tasks):
+                task.cancel()
+            if streaming_backend.active_tasks:
+                await asyncio.gather(*streaming_backend.active_tasks, return_exceptions=True)
             await backend.unload()
             logger.info(json.dumps({"event": "shutdown_complete", "in_flight_remaining": app.state.in_flight}))
 
     app = FastAPI(title=cfg.app_name, lifespan=lifespan)
 
     @app.middleware("http")
-    async def request_context_middleware(request: Request, call_next):
+    async def request_id_middleware(request: Request, call_next):
         req_id = request.headers.get("X-Request-ID") or f"req-{uuid.uuid4().hex[:12]}"
         request.state.request_id = req_id
-        t0 = time.perf_counter()
         response = await call_next(request)
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         response.headers["X-Request-ID"] = req_id
-        logger.info(
-            json.dumps(
-                {
-                    "event": "http_request",
-                    "request_id": req_id,
-                    "method": request.method,
-                    "path": request.url.path,
-                    "status_code": response.status_code,
-                    "latency_ms": elapsed_ms,
-                }
-            )
-        )
         return response
 
     @app.exception_handler(RequestValidationError)
@@ -128,49 +124,42 @@ def create_app(settings: Optional[ServiceSettings] = None) -> FastAPI:
         return JSONResponse(status_code=exc.status_code, content=payload.model_dump())
 
     @app.get("/healthz")
-    async def healthz(request: Request):
-        return {
-            "status": "alive",
-            "service": cfg.app_name,
-            "request_id": request.state.request_id,
-        }
+    async def healthz():
+        return {"status": "alive", "app": cfg.app_name}
 
     @app.get("/readyz")
-    async def readyz(request: Request):
+    async def readyz():
         if not getattr(app.state, "is_ready", False):
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={"error_code": "MODEL_NOT_READY", "message": "Inference backend is not ready to accept traffic."},
+                detail={"error_code": "SERVICE_UNREADY", "message": "Model backend is not ready"},
             )
-        return {
-            "status": "ready",
-            "model_id": cfg.model_id,
-            "request_id": request.state.request_id,
-        }
+        return {"status": "ready", "model_id": cfg.model_id, "in_flight": app.state.in_flight}
 
-    @app.post("/generate", response_model=GenerateResponse)
+    @app.post("/generate")
     async def generate(body: GenerateRequest, request: Request):
         if not getattr(app.state, "is_ready", False):
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={"error_code": "SERVICE_UNAVAILABLE", "message": "Backend not ready."},
+                detail={"error_code": "SERVICE_UNREADY", "message": "Model backend is not ready"},
             )
-        if len(body.prompt) > cfg.max_prompt_chars:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "error_code": "PROMPT_TOO_LONG",
-                    "message": f"Prompt length {len(body.prompt)} exceeds max_prompt_chars={cfg.max_prompt_chars}.",
-                },
+
+        if body.stream:
+            app.state.in_flight += 1
+
+            def _decrement_in_flight() -> None:
+                app.state.in_flight = max(0, app.state.in_flight - 1)
+
+            stream_iter = app.state.streaming_backend.stream_tokens(
+                request_id=request.state.request_id,
+                prompt=body.prompt,
+                num_chunks=body.num_chunks,
+                chunk_delay_sec=body.chunk_delay_sec,
+                fail_on_chunk=body.fail_on_chunk,
+                request=request,
+                on_finish=_decrement_in_flight,
             )
-        if body.max_new_tokens > cfg.max_new_tokens:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "error_code": "MAX_TOKENS_EXCEEDED",
-                    "message": f"Requested max_new_tokens={body.max_new_tokens} exceeds limit={cfg.max_new_tokens}.",
-                },
-            )
+            return StreamingResponse(stream_iter, media_type="application/x-ndjson")
 
         app.state.in_flight += 1
         t0 = time.perf_counter()
