@@ -1,0 +1,21 @@
+{
+  "day": 52,
+  "status": "verified",
+  "settings": {
+    "app_name": "track1-inference-service",
+    "model_id": "fake-llm-v1",
+    "max_prompt_chars": 4096,
+    "max_new_tokens": 256,
+    "startup_delay_sec": 0.0,
+    "force_unready": false,
+    "max_concurrent_requests": 2,
+    "max_queue_size": 2,
+    "default_deadline_sec": 2.0
+  },
+  "error_contracts": {
+    "unready": "503 SERVICE_UNAVAILABLE",
+    "overload": "429 OVERLOAD_REJECTED",
+    "deadline": "504 REQUEST_DEADLINE_EXCEEDED",
+    "invalid_deadline": "400 INVALID_DEADLINE"
+  }
+}

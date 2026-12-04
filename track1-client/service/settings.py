@@ -9,6 +9,11 @@ class ServiceSettings(BaseModel):
     max_new_tokens: int = Field(default=256, ge=1, le=2048)
     startup_delay_sec: float = Field(default=0.0, ge=0.0, le=30.0)
     force_unready: bool = Field(default=False)
+    max_concurrent_requests: int = Field(default=2, ge=1, le=128)
+    max_queue_size: int = Field(default=2, ge=0, le=512)
+    default_deadline_sec: float = Field(default=2.0, gt=0.0, le=60.0)
+    drain_timeout_sec: float = Field(default=5.0, ge=0.0, le=120.0)
+    drain_log_path: str = Field(default="logs/day53-drain.jsonl", min_length=1)
 
     @classmethod
     def from_env(cls) -> "ServiceSettings":
@@ -19,6 +24,11 @@ class ServiceSettings(BaseModel):
             "max_new_tokens": int(os.getenv("INFERENCE_MAX_NEW_TOKENS", "256")),
             "startup_delay_sec": float(os.getenv("INFERENCE_STARTUP_DELAY_SEC", "0.0")),
             "force_unready": os.getenv("INFERENCE_FORCE_UNREADY", "false").lower() in ("1", "true", "yes"),
+            "max_concurrent_requests": int(os.getenv("INFERENCE_MAX_CONCURRENT", "2")),
+            "max_queue_size": int(os.getenv("INFERENCE_MAX_QUEUE_SIZE", "2")),
+            "default_deadline_sec": float(os.getenv("INFERENCE_DEFAULT_DEADLINE_SEC", "2.0")),
+            "drain_timeout_sec": float(os.getenv("INFERENCE_DRAIN_TIMEOUT_SEC", "5.0")),
+            "drain_log_path": os.getenv("INFERENCE_DRAIN_LOG_PATH", "logs/day53-drain.jsonl"),
         }
         return cls(**raw)
 
