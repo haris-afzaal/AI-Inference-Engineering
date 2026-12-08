@@ -1,0 +1,5 @@
+{"ts": 1796390758.9219, "request_id": "req-gate-fail-unready", "state": "accepted", "model_id": "fake-llm-v1", "prompt_chars": 21}
+{"ts": 1796390758.9318, "request_id": "req-gate-fail-unready", "state": "rejected", "model_id": "fake-llm-v1", "duration_ms": 9.901, "reason": "service_state_starting", "error_code": "SERVICE_UNAVAILABLE"}
+{"ts": 1796390759.001, "request_id": "req-gate-fail-recovered", "state": "accepted", "model_id": "fake-llm-v1", "prompt_chars": 26}
+{"ts": 1796390759.0141, "request_id": "req-gate-fail-recovered", "state": "started", "model_id": "fake-llm-v1"}
+{"ts": 1796390759.0438, "request_id": "req-gate-fail-recovered", "state": "completed", "model_id": "fake-llm-v1", "tokens_generated": 6, "duration_ms": 42.813, "reason": "ok"}

@@ -1,20 +1,22 @@
 import asyncio
 import json
 import logging
-import signal
-import threading
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any, Optional
+from dataclasses import asdict
+from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from service.admission import BoundedAdmissionController, DeadlineExceededError, OverloadError
 from service.lifecycle import ServiceLifecycle, ServiceState
+from service.logging import RequestLifecycleLogger, RequestState
+from service.metrics import ServiceMetrics
 from service.settings import ServiceSettings, validate_settings_or_raise
 from service.streaming import StreamingBackend
 
@@ -68,16 +70,32 @@ class ErrorDetail(BaseModel):
     message: str
 
 
+def _read_rss_bytes() -> int:
+    try:
+        with open("/proc/self/statm", "r", encoding="utf-8") as fh:
+            rss_pages = int(fh.read().split()[1])
+        return rss_pages * os.sysconf("SC_PAGE_SIZE")
+    except Exception:
+        return 0
+
+
 def create_app(settings: Optional[ServiceSettings] = None) -> FastAPI:
     cfg = settings or validate_settings_or_raise()
+    drain_timeout_sec = float(os.getenv("INFERENCE_DRAIN_TIMEOUT_SEC", "5.0"))
+    request_log_path = os.getenv("INFERENCE_REQUEST_LOG_PATH", "logs/day54-request.jsonl")
+    metrics = ServiceMetrics(model_id=cfg.model_id, device="cpu_fallback")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.settings = cfg
+        app.state.metrics = metrics
+        lifecycle = ServiceLifecycle(log_path="logs/day53-drain.jsonl")
+        req_logger = RequestLifecycleLogger(log_path=request_log_path)
+        app.state.lifecycle = lifecycle
+        app.state.request_logger = req_logger
         app.state.is_ready = False
         app.state.in_flight = 0
         event_sink = getattr(app.state, "event_sink", None)
-        lifecycle = ServiceLifecycle(log_path=cfg.drain_log_path)
         backend = FakeInferenceBackend(model_id=cfg.model_id)
         streaming_backend = StreamingBackend(model_id=cfg.model_id, event_sink=event_sink)
         admission = BoundedAdmissionController(
@@ -86,7 +104,6 @@ def create_app(settings: Optional[ServiceSettings] = None) -> FastAPI:
             default_deadline_sec=cfg.default_deadline_sec,
             event_sink=event_sink,
         )
-        app.state.lifecycle = lifecycle
         app.state.backend = backend
         app.state.streaming_backend = streaming_backend
         app.state.admission = admission
@@ -95,73 +112,39 @@ def create_app(settings: Optional[ServiceSettings] = None) -> FastAPI:
         if not cfg.force_unready:
             lifecycle.mark_ready()
             app.state.is_ready = True
-        logger.info(json.dumps({"event": "startup_complete", "model_id": cfg.model_id, "is_ready": app.state.is_ready}))
-
-        drain_task: Optional[asyncio.Task] = None
-
-        async def _drain_and_cleanup() -> None:
-            report = await lifecycle.drain(cfg.drain_timeout_sec)
-            if report.expired_in_flight > 0:
-                for task in list(streaming_backend.active_tasks):
-                    task.cancel()
-                if streaming_backend.active_tasks:
-                    await asyncio.gather(*streaming_backend.active_tasks, return_exceptions=True)
-
-        def _begin_drain() -> None:
-            nonlocal drain_task
-            app.state.is_ready = False
-            if drain_task is None or drain_task.done():
-                if lifecycle.state in (ServiceState.STARTING, ServiceState.READY):
-                    drain_task = asyncio.create_task(_drain_and_cleanup())
-
-        loop = asyncio.get_running_loop()
-        prev_handlers: dict[int, Any] = {}
-        if threading.current_thread() is threading.main_thread():
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                try:
-                    prev = signal.getsignal(sig)
-                    prev_handlers[sig] = prev
-
-                    def _make_handler(s: int, prev_handler: Any):
-                        def _handler(signum: int, frame: Any) -> None:
-                            app.state.is_ready = False
-                            try:
-                                loop.call_soon_threadsafe(_begin_drain)
-                            except RuntimeError:
-                                pass
-                            if callable(prev_handler):
-                                prev_handler(signum, frame)
-                            elif prev_handler == signal.SIG_DFL:
-                                signal.signal(s, signal.SIG_DFL)
-                                signal.raise_signal(s)
-
-                        return _handler
-
-                    signal.signal(sig, _make_handler(sig, prev))
-                except (ValueError, OSError):
-                    pass
-
+        metrics.set_memory_bytes("rss", _read_rss_bytes())
+        logger.info(
+            json.dumps(
+                {
+                    "event": "startup_complete",
+                    "model_id": cfg.model_id,
+                    "state": lifecycle.state.value,
+                    "is_ready": lifecycle.is_ready(),
+                }
+            )
+        )
         try:
             yield
         finally:
-            for sig, prev in prev_handlers.items():
-                try:
-                    signal.signal(sig, prev)
-                except (ValueError, OSError):
-                    pass
             app.state.is_ready = False
-            if drain_task is not None:
-                await drain_task
-            else:
-                await _drain_and_cleanup()
+            report = await lifecycle.drain(timeout_sec=drain_timeout_sec)
             for task in list(streaming_backend.active_tasks):
                 task.cancel()
             if streaming_backend.active_tasks:
                 await asyncio.gather(*streaming_backend.active_tasks, return_exceptions=True)
             await backend.unload()
-            logger.info(json.dumps({"event": "shutdown_complete", "in_flight_remaining": app.state.in_flight}))
+            logger.info(
+                json.dumps(
+                    {
+                        "event": "shutdown_complete",
+                        "drain_report": asdict(report),
+                        "in_flight_remaining": lifecycle.in_flight,
+                    }
+                )
+            )
 
     app = FastAPI(title=cfg.app_name, lifespan=lifespan)
+    app.state.metrics = metrics
 
     @app.middleware("http")
     async def request_id_middleware(request: Request, call_next):
@@ -174,6 +157,9 @@ def create_app(settings: Optional[ServiceSettings] = None) -> FastAPI:
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request: Request, exc: RequestValidationError):
         req_id = getattr(request.state, "request_id", "req-unknown")
+        if request.url.path == "/generate":
+            metrics.record_request("/generate", "rejected")
+            metrics.record_error("VALIDATION_ERROR")
         payload = ErrorDetail(
             request_id=req_id,
             error_code="VALIDATION_ERROR",
@@ -192,41 +178,110 @@ def create_app(settings: Optional[ServiceSettings] = None) -> FastAPI:
         )
         return JSONResponse(status_code=exc.status_code, content=payload.model_dump())
 
+    @app.get("/metrics")
+    async def get_metrics():
+        admission = getattr(app.state, "admission", None)
+        queued = getattr(getattr(admission, "stats", None), "queued", 0)
+        metrics.set_queue_depth(queued)
+        metrics.set_memory_bytes("rss", _read_rss_bytes())
+        body, content_type = metrics.render_latest()
+        return Response(content=body, media_type=content_type)
+
     @app.get("/healthz")
     async def healthz():
-        lifecycle: Optional[ServiceLifecycle] = getattr(app.state, "lifecycle", None)
-        if lifecycle is not None and not lifecycle.is_live():
+        lifecycle: ServiceLifecycle = app.state.lifecycle
+        if not lifecycle.is_live():
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={"error_code": "SERVICE_STOPPED", "message": "Service is stopped"},
+                detail={"error_code": "SERVICE_STOPPED", "message": "Service has stopped"},
             )
-        state_val = lifecycle.state.value if lifecycle is not None else "unknown"
-        return {"status": "alive", "app": cfg.app_name, "state": state_val}
+        return {"status": "alive", "state": lifecycle.state.value, "app": cfg.app_name}
 
     @app.get("/readyz")
     async def readyz():
-        lifecycle: Optional[ServiceLifecycle] = getattr(app.state, "lifecycle", None)
-        ready = getattr(app.state, "is_ready", False) and (lifecycle is None or lifecycle.is_ready())
-        if not ready:
+        lifecycle: ServiceLifecycle = app.state.lifecycle
+        if not lifecycle.is_ready():
+            code = "SERVICE_DRAINING" if lifecycle.state == ServiceState.DRAINING else "MODEL_NOT_READY"
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={"error_code": "SERVICE_UNREADY", "message": "Model backend is not ready"},
+                detail={"error_code": code, "message": f"Service is in state '{lifecycle.state.value}'"},
             )
         return {
             "status": "ready",
+            "state": lifecycle.state.value,
             "model_id": cfg.model_id,
-            "in_flight": app.state.in_flight,
-            "state": lifecycle.state.value if lifecycle is not None else "ready",
+            "in_flight": lifecycle.in_flight,
         }
 
     @app.post("/generate")
     async def generate(body: GenerateRequest, request: Request):
-        lifecycle: Optional[ServiceLifecycle] = getattr(app.state, "lifecycle", None)
-        ready = getattr(app.state, "is_ready", False) and (lifecycle is None or lifecycle.is_ready())
-        if not ready:
+        t0 = time.perf_counter()
+        req_id = request.state.request_id
+        lifecycle: ServiceLifecycle = app.state.lifecycle
+        req_logger: RequestLifecycleLogger = app.state.request_logger
+
+        req_logger.log_transition(
+            req_id,
+            RequestState.ACCEPTED,
+            model_id=cfg.model_id,
+            prompt_chars=len(body.prompt),
+        )
+
+        def _elapsed_ms() -> float:
+            return (time.perf_counter() - t0) * 1000.0
+
+        if not lifecycle.is_ready():
+            code = "SERVICE_DRAINING" if lifecycle.state == ServiceState.DRAINING else "SERVICE_UNAVAILABLE"
+            metrics.record_request("/generate", "rejected")
+            metrics.record_error(code)
+            req_logger.log_transition(
+                req_id,
+                RequestState.REJECTED,
+                model_id=cfg.model_id,
+                duration_ms=_elapsed_ms(),
+                reason=f"service_state_{lifecycle.state.value}",
+                error_code=code,
+            )
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={"error_code": "SERVICE_UNREADY", "message": "Model backend is not ready"},
+                detail={"error_code": code, "message": f"Service is not ready (state={lifecycle.state.value})"},
+            )
+
+        if len(body.prompt) > cfg.max_prompt_chars:
+            metrics.record_request("/generate", "rejected")
+            metrics.record_error("PROMPT_TOO_LONG")
+            req_logger.log_transition(
+                req_id,
+                RequestState.REJECTED,
+                model_id=cfg.model_id,
+                duration_ms=_elapsed_ms(),
+                reason="prompt_too_long",
+                error_code="PROMPT_TOO_LONG",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error_code": "PROMPT_TOO_LONG",
+                    "message": f"Prompt length {len(body.prompt)} exceeds max_prompt_chars={cfg.max_prompt_chars}.",
+                },
+            )
+        if body.max_new_tokens > cfg.max_new_tokens:
+            metrics.record_request("/generate", "rejected")
+            metrics.record_error("MAX_TOKENS_EXCEEDED")
+            req_logger.log_transition(
+                req_id,
+                RequestState.REJECTED,
+                model_id=cfg.model_id,
+                duration_ms=_elapsed_ms(),
+                reason="max_tokens_exceeded",
+                error_code="MAX_TOKENS_EXCEEDED",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error_code": "MAX_TOKENS_EXCEEDED",
+                    "message": f"Requested max_new_tokens={body.max_new_tokens} exceeds limit={cfg.max_new_tokens}.",
+                },
             )
 
         deadline_header = request.headers.get("X-Request-Deadline-Sec")
@@ -237,6 +292,16 @@ def create_app(settings: Optional[ServiceSettings] = None) -> FastAPI:
                 if req_deadline <= 0:
                     raise ValueError("Deadline must be positive")
             except ValueError:
+                metrics.record_request("/generate", "rejected")
+                metrics.record_error("INVALID_DEADLINE")
+                req_logger.log_transition(
+                    req_id,
+                    RequestState.REJECTED,
+                    model_id=cfg.model_id,
+                    duration_ms=_elapsed_ms(),
+                    reason="invalid_deadline",
+                    error_code="INVALID_DEADLINE",
+                )
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail={
@@ -245,91 +310,208 @@ def create_app(settings: Optional[ServiceSettings] = None) -> FastAPI:
                     },
                 )
 
-        if lifecycle is not None and not lifecycle.try_accept_request():
+        if not lifecycle.try_accept_request():
+            metrics.record_request("/generate", "rejected")
+            metrics.record_error("SERVICE_DRAINING")
+            req_logger.log_transition(
+                req_id,
+                RequestState.REJECTED,
+                model_id=cfg.model_id,
+                duration_ms=_elapsed_ms(),
+                reason="service_draining",
+                error_code="SERVICE_DRAINING",
+            )
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={"error_code": "SERVICE_UNREADY", "message": "Model backend is not ready"},
+                detail={"error_code": "SERVICE_DRAINING", "message": "Service is draining and rejecting new requests"},
             )
+        app.state.in_flight = lifecycle.in_flight
+        metrics.inc_stage("in_flight")
 
         if body.stream:
+            finished = False
+
+            def _finish_once() -> None:
+                nonlocal finished
+                if not finished:
+                    finished = True
+                    lifecycle.finish_request()
+                    app.state.in_flight = lifecycle.in_flight
+                    metrics.dec_stage("in_flight")
+
             async def _admitted_stream():
+                chunks_sent = 0
+                terminal_logged = False
                 try:
-                    async with app.state.admission.admit(request.state.request_id, deadline_sec=req_deadline) as rem_sec:
-                        app.state.in_flight += 1
-                        decremented = False
-
-                        def _decrement_in_flight() -> None:
-                            nonlocal decremented
-                            if not decremented:
-                                decremented = True
-                                app.state.in_flight = max(0, app.state.in_flight - 1)
-
-                        try:
-                            async for chunk in app.state.streaming_backend.stream_tokens(
-                                request_id=request.state.request_id,
-                                prompt=body.prompt,
-                                num_chunks=body.num_chunks,
-                                chunk_delay_sec=min(body.chunk_delay_sec, max(0.005, rem_sec / max(1, body.num_chunks + 1))),
-                                fail_on_chunk=body.fail_on_chunk,
-                                request=request,
-                                on_finish=_decrement_in_flight,
-                            ):
-                                yield chunk
-                        finally:
-                            _decrement_in_flight()
+                    async with app.state.admission.admit(req_id, deadline_sec=req_deadline) as rem_sec:
+                        req_logger.log_transition(req_id, RequestState.STARTED, model_id=cfg.model_id)
+                        async for chunk in app.state.streaming_backend.stream_tokens(
+                            request_id=req_id,
+                            prompt=body.prompt,
+                            num_chunks=body.num_chunks,
+                            chunk_delay_sec=min(body.chunk_delay_sec, max(0.005, rem_sec / max(1, body.num_chunks + 1))),
+                            fail_on_chunk=body.fail_on_chunk,
+                            request=request,
+                            on_finish=_finish_once,
+                        ):
+                            chunks_sent += 1
+                            if chunks_sent == 1:
+                                req_logger.log_transition(
+                                    req_id,
+                                    RequestState.FIRST_CHUNK,
+                                    model_id=cfg.model_id,
+                                    duration_ms=_elapsed_ms(),
+                                )
+                            yield chunk
+                    metrics.record_request("/generate", "completed", output_tokens=chunks_sent)
+                    req_logger.log_transition(
+                        req_id,
+                        RequestState.COMPLETED,
+                        model_id=cfg.model_id,
+                        tokens_generated=chunks_sent,
+                        duration_ms=_elapsed_ms(),
+                        reason="stream_completed",
+                    )
+                    terminal_logged = True
                 except OverloadError as exc:
+                    _finish_once()
+                    metrics.record_request("/generate", "rejected")
+                    metrics.record_error("OVERLOAD_REJECTED")
+                    req_logger.log_transition(
+                        req_id,
+                        RequestState.REJECTED,
+                        model_id=cfg.model_id,
+                        duration_ms=_elapsed_ms(),
+                        reason="overload",
+                        error_code="OVERLOAD_REJECTED",
+                    )
+                    terminal_logged = True
                     err = {
-                        "request_id": request.state.request_id,
+                        "request_id": req_id,
                         "error_code": "OVERLOAD_REJECTED",
                         "message": str(exc),
                         "done": True,
                     }
                     yield json.dumps(err) + "\n"
                 except DeadlineExceededError as exc:
+                    _finish_once()
+                    metrics.record_request("/generate", "timed_out")
+                    metrics.record_error("REQUEST_DEADLINE_EXCEEDED")
+                    req_logger.log_transition(
+                        req_id,
+                        RequestState.TIMED_OUT,
+                        model_id=cfg.model_id,
+                        duration_ms=_elapsed_ms(),
+                        reason="deadline_exceeded",
+                        error_code="REQUEST_DEADLINE_EXCEEDED",
+                    )
+                    terminal_logged = True
                     err = {
-                        "request_id": request.state.request_id,
+                        "request_id": req_id,
                         "error_code": "REQUEST_DEADLINE_EXCEEDED",
                         "message": str(exc),
                         "done": True,
                     }
                     yield json.dumps(err) + "\n"
+                except asyncio.CancelledError:
+                    _finish_once()
+                    if not terminal_logged:
+                        metrics.record_request("/generate", "cancelled", output_tokens=chunks_sent)
+                        req_logger.log_transition(
+                            req_id,
+                            RequestState.CANCELLED,
+                            model_id=cfg.model_id,
+                            tokens_generated=chunks_sent,
+                            duration_ms=_elapsed_ms(),
+                            reason="client_cancelled",
+                        )
+                        terminal_logged = True
+                    raise
+                except Exception as exc:
+                    _finish_once()
+                    if not terminal_logged:
+                        metrics.record_request("/generate", "failed", output_tokens=chunks_sent)
+                        metrics.record_error("STREAM_BACKEND_ERROR")
+                        req_logger.log_transition(
+                            req_id,
+                            RequestState.FAILED,
+                            model_id=cfg.model_id,
+                            tokens_generated=chunks_sent,
+                            duration_ms=_elapsed_ms(),
+                            reason=type(exc).__name__,
+                            error_code="STREAM_BACKEND_ERROR",
+                        )
+                        terminal_logged = True
+                    raise
                 finally:
-                    if lifecycle is not None:
-                        lifecycle.finish_request()
+                    _finish_once()
 
             return StreamingResponse(_admitted_stream(), media_type="application/x-ndjson")
 
-        t0 = time.perf_counter()
         try:
-            async with app.state.admission.admit(request.state.request_id, deadline_sec=req_deadline):
-                app.state.in_flight += 1
-                try:
-                    output_text, tokens_gen = await app.state.backend.generate(body.prompt, body.max_new_tokens)
-                finally:
-                    app.state.in_flight = max(0, app.state.in_flight - 1)
+            async with app.state.admission.admit(req_id, deadline_sec=req_deadline):
+                req_logger.log_transition(req_id, RequestState.STARTED, model_id=cfg.model_id)
+                output_text, tokens_gen = await app.state.backend.generate(body.prompt, body.max_new_tokens)
         except OverloadError as exc:
+            metrics.record_request("/generate", "rejected")
+            metrics.record_error("OVERLOAD_REJECTED")
+            req_logger.log_transition(
+                req_id,
+                RequestState.REJECTED,
+                model_id=cfg.model_id,
+                duration_ms=_elapsed_ms(),
+                reason="overload",
+                error_code="OVERLOAD_REJECTED",
+            )
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={
-                    "error_code": "OVERLOAD_REJECTED",
-                    "message": str(exc),
-                },
+                detail={"error_code": "OVERLOAD_REJECTED", "message": str(exc)},
             )
         except DeadlineExceededError as exc:
+            metrics.record_request("/generate", "timed_out")
+            metrics.record_error("REQUEST_DEADLINE_EXCEEDED")
+            req_logger.log_transition(
+                req_id,
+                RequestState.TIMED_OUT,
+                model_id=cfg.model_id,
+                duration_ms=_elapsed_ms(),
+                reason="deadline_exceeded",
+                error_code="REQUEST_DEADLINE_EXCEEDED",
+            )
             raise HTTPException(
                 status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-                detail={
-                    "error_code": "REQUEST_DEADLINE_EXCEEDED",
-                    "message": str(exc),
-                },
+                detail={"error_code": "REQUEST_DEADLINE_EXCEEDED", "message": str(exc)},
             )
+        except Exception as exc:
+            metrics.record_request("/generate", "failed")
+            metrics.record_error("BACKEND_ERROR")
+            req_logger.log_transition(
+                req_id,
+                RequestState.FAILED,
+                model_id=cfg.model_id,
+                duration_ms=_elapsed_ms(),
+                reason=type(exc).__name__,
+                error_code="BACKEND_ERROR",
+            )
+            raise
         finally:
-            if lifecycle is not None:
-                lifecycle.finish_request()
-        latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            lifecycle.finish_request()
+            app.state.in_flight = lifecycle.in_flight
+            metrics.dec_stage("in_flight")
+
+        latency_ms = round(_elapsed_ms(), 3)
+        metrics.record_request("/generate", "completed", output_tokens=tokens_gen)
+        req_logger.log_transition(
+            req_id,
+            RequestState.COMPLETED,
+            model_id=cfg.model_id,
+            tokens_generated=tokens_gen,
+            duration_ms=latency_ms,
+            reason="ok",
+        )
 
         return GenerateResponse(
-            request_id=request.state.request_id,
+            request_id=req_id,
             model_id=cfg.model_id,
             output_text=output_text,
             tokens_generated=tokens_gen,

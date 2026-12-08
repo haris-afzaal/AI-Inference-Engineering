@@ -1,0 +1,4 @@
+{"ts": 1796388482.6375, "request_id": "req-smoke-1", "state": "accepted", "model_id": "fake-llm-v1", "prompt_chars": 18}
+{"ts": 1796388482.6913, "request_id": "req-smoke-1", "state": "completed", "tokens_generated": 5, "duration_ms": 12.4, "reason": "ok"}
+{"ts": 1796388556.1696, "request_id": "req-smoke-1", "state": "accepted", "model_id": "fake-llm-v1", "prompt_chars": 18}
+{"ts": 1796388556.1804, "request_id": "req-smoke-1", "state": "completed", "tokens_generated": 5, "duration_ms": 12.4, "reason": "ok"}

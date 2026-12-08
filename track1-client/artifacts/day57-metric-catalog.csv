@@ -1,0 +1,9 @@
+metric_name,prometheus_type,unit,allowed_labels,label_cardinality_bound,unsafe_excluded_labels,operational_question
+inference_requests_total,counter,requests,"model,endpoint,outcome",<= 20,"request_id,prompt,client_ip,user_id","At what rate are requests arriving and finishing by terminal outcome?"
+inference_active_requests,gauge,requests,"model,stage",<= 8,"request_id,prompt,user_id","How many requests are currently queued or executing in-flight?"
+inference_queue_depth,gauge,requests,"model",<= 4,"request_id,prompt,user_id","Is admission queueing building up toward the queue cap?"
+inference_errors_total,counter,errors,"model,error_code",<= 32,"request_id,error_message,prompt","Which bounded failure class is spiking?"
+inference_ttft_seconds,histogram,seconds,"model,outcome",<= 16,"request_id,prompt_chars,user_id","How are TTFT p50/p95/p99 latencies behaving?"
+inference_itl_seconds,histogram,seconds,"model",<= 4,"request_id,token_text,user_id","Is token decode pacing degrading under concurrent load?"
+inference_output_tokens_total,counter,tokens,"model,outcome",<= 16,"request_id,prompt,output_text","What is token generation throughput for completed vs cancelled streams?"
+inference_gpu_memory_bytes,gauge,bytes,"device,memory_type",<= 8,"request_id,pid,container_id","How close is GPU VRAM or CPU fallback RSS to the hardware ceiling?"

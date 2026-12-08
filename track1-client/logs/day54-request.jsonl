@@ -1,0 +1,6 @@
+{"ts": 1796389026.1644, "request_id": "req-day54-live-01", "state": "accepted", "model_id": "fake-llm-v1", "prompt_chars": 26}
+{"ts": 1796389026.171, "request_id": "req-day54-live-01", "state": "started", "model_id": "fake-llm-v1"}
+{"ts": 1796389026.2442, "request_id": "req-day54-live-01", "state": "first_chunk", "model_id": "fake-llm-v1", "duration_ms": 79.858}
+{"ts": 1796389026.359, "request_id": "req-day54-live-01", "state": "completed", "model_id": "fake-llm-v1", "tokens_generated": 3, "duration_ms": 194.634, "reason": "stream_completed"}
+{"ts": 1796389026.4146, "request_id": "req-day54-reject-02", "state": "accepted", "model_id": "fake-llm-v1", "prompt_chars": 17}
+{"ts": 1796389026.4266, "request_id": "req-day54-reject-02", "state": "rejected", "model_id": "fake-llm-v1", "duration_ms": 12.004, "reason": "invalid_deadline", "error_code": "INVALID_DEADLINE"}
